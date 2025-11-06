@@ -1,0 +1,310 @@
+'use client'
+
+import { useState } from 'react'
+import { useRouter } from 'next/navigation'
+import ProtectedRoute from '@/components/auth/ProtectedRoute'
+import DashboardLayout from '@/components/layout/DashboardLayout'
+import StepIndicator from '@/components/estimates/StepIndicator'
+import CustomerSelect from '@/components/estimates/CustomerSelect'
+import InvoiceInfo from '@/components/invoices/InvoiceInfo'
+import ItemsInput from '@/components/estimates/ItemsInput'
+import InvoicePreview from '@/components/invoices/InvoicePreview'
+import Button from '@/components/ui/Button'
+import { supabase } from '@/lib/supabase'
+import { useAuth } from '@/app/contexts/AuthContext'
+
+interface Customer {
+  id: string
+  company_name: string
+  address: string | null
+  contact_name: string | null
+  position: string | null
+  phone: string | null
+  email: string | null
+}
+
+interface InvoiceItem {
+  id: string
+  type: 'item' | 'text'
+  item_name: string
+  quantity: number
+  unit: string
+  unit_price: number
+  amount: number
+  text_content?: string
+}
+
+function InvoiceNewContent() {
+  const router = useRouter()
+  const { user } = useAuth()
+  const [currentStep, setCurrentStep] = useState(1)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  const steps = ['顧客選択', '請求書情報', '明細入力', 'プレビュー']
+
+  // Step1: 顧客データ
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
+
+  // Step2: 請求書情報
+  const [invoiceInfo, setInvoiceInfo] = useState({
+    invoice_number: '',
+    issue_date: new Date().toISOString().split('T')[0],
+    payment_due_date: '',
+    title: '',
+  })
+
+  // Step3: 明細データ
+  const [itemsData, setItemsData] = useState({
+    items: [] as InvoiceItem[],
+    notes: '',
+    subtotal: 0,
+    tax_amount: 0,
+    total_amount: 0,
+  })
+
+  // 次へ
+  const handleNext = () => {
+    // バリデーション
+    if (currentStep === 1 && !selectedCustomer) {
+      alert('顧客を選択してください')
+      return
+    }
+
+    if (currentStep === 2) {
+      if (!invoiceInfo.invoice_number || !invoiceInfo.issue_date || !invoiceInfo.payment_due_date || !invoiceInfo.title) {
+        alert('必須項目を入力してください')
+        return
+      }
+
+      // 振込期限のバリデーション
+      const issueDate = new Date(invoiceInfo.issue_date)
+      const paymentDueDate = new Date(invoiceInfo.payment_due_date)
+      if (paymentDueDate <= issueDate) {
+        alert('振込期限は発行日よりも後の日付を指定してください')
+        return
+      }
+    }
+
+    if (currentStep === 3) {
+      if (itemsData.items.length === 0) {
+        alert('明細を入力してください')
+        return
+      }
+
+      // 明細の必須項目チェック（項目行のみ）
+      const itemRows = itemsData.items.filter((item) => item.type === 'item')
+      const hasEmptyItem = itemRows.some(
+        (item) => !item.item_name || item.quantity <= 0 || item.unit_price < 0
+      )
+
+      if (hasEmptyItem) {
+        alert('項目行の必須項目を入力してください')
+        return
+      }
+
+      // テキスト行の必須項目チェック
+      const textRows = itemsData.items.filter((item) => item.type === 'text')
+      const hasEmptyTextRow = textRows.some((item) => !item.text_content)
+
+      if (hasEmptyTextRow) {
+        alert('テキスト行の内容を入力してください')
+        return
+      }
+    }
+
+    setCurrentStep((prev) => Math.min(prev + 1, steps.length))
+  }
+
+  // 戻る
+  const handleBack = () => {
+    setCurrentStep((prev) => Math.max(prev - 1, 1))
+  }
+
+  // 下書き保存
+  const handleSaveDraft = async () => {
+    await saveInvoice('draft')
+  }
+
+  // 確定保存
+  const handleSaveConfirmed = async () => {
+    await saveInvoice('confirmed')
+  }
+
+  // 請求書保存処理
+  const saveInvoice = async (status: 'draft' | 'confirmed') => {
+    if (!user || !selectedCustomer) {
+      alert('顧客が選択されていません')
+      return
+    }
+
+    setSaving(true)
+    setError('')
+
+    try {
+      // 請求書データの保存
+      const { data: invoiceData, error: invoiceError } = await supabase
+        .from('invoices')
+        .insert({
+          user_id: user.id,
+          customer_id: selectedCustomer.id,
+          invoice_number: invoiceInfo.invoice_number,
+          issue_date: invoiceInfo.issue_date,
+          payment_due_date: invoiceInfo.payment_due_date || null,
+          title: invoiceInfo.title,
+          subtotal: itemsData.subtotal,
+          discount_amount: 0,
+          discount_rate: null,
+          tax_amount: itemsData.tax_amount,
+          total_amount: itemsData.total_amount,
+          notes: itemsData.notes || null,
+          status: 'draft', // 一旦draftで保存
+          pdf_url: null,
+        })
+        .select()
+        .single()
+
+      if (invoiceError) throw invoiceError
+
+      // 明細データの保存
+      const itemsToInsert = itemsData.items.map((item, index) => ({
+        invoice_id: invoiceData.id,
+        item_order: index + 1,
+        type: item.type,
+        item_name: item.type === 'text' || item.type === 'discount' ? '' : item.item_name,
+        quantity: item.quantity,
+        unit: item.unit || null,
+        unit_price: item.unit_price,
+        amount: item.amount,
+        text_content: item.type === 'text' || item.type === 'discount' ? item.text_content : null,
+      }))
+
+      const { error: itemsError } = await supabase
+        .from('invoice_items')
+        .insert(itemsToInsert)
+
+      if (itemsError) throw itemsError
+
+      // 確定保存の場合はconfirm_invoice()を呼び出し
+      if (status === 'confirmed') {
+        const { error: confirmError } = await supabase
+          .rpc('confirm_invoice', {
+            p_invoice_id: invoiceData.id
+          })
+
+        if (confirmError) throw confirmError
+      }
+
+      alert(
+        status === 'draft'
+          ? '下書きとして保存しました'
+          : '請求書を確定しました'
+      )
+
+      // 請求書一覧ページへ遷移
+      router.push('/dashboard/invoices')
+    } catch (error) {
+      console.error('Error saving invoice:', error)
+      setError('保存に失敗しました')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <DashboardLayout>
+      <div className="max-w-5xl mx-auto">
+        {/* ページヘッダー */}
+        <div className="mb-6">
+          <h1 className="text-xl font-bold text-gray-900">請求書作成</h1>
+          <p className="text-sm text-gray-600 mt-1">
+            ステップに従って請求書を作成してください
+          </p>
+        </div>
+
+        {/* ステップインジケーター */}
+        <StepIndicator currentStep={currentStep} steps={steps} />
+
+        {/* エラーメッセージ */}
+        {error && (
+          <div className="mb-6 p-4 bg-red-50 rounded-md">
+            <p className="text-sm text-red-800">{error}</p>
+          </div>
+        )}
+
+        {/* ステップコンテンツ */}
+        <div className="mb-6">
+          {currentStep === 1 && (
+            <CustomerSelect
+              onSelect={setSelectedCustomer}
+              selectedCustomer={selectedCustomer}
+            />
+          )}
+
+          {currentStep === 2 && (
+            <InvoiceInfo data={invoiceInfo} onChange={setInvoiceInfo} />
+          )}
+
+          {currentStep === 3 && (
+            <ItemsInput data={itemsData} onChange={setItemsData} />
+          )}
+
+          {currentStep === 4 && (
+            <InvoicePreview
+              data={{
+                customer: selectedCustomer,
+                invoice_number: invoiceInfo.invoice_number,
+                issue_date: invoiceInfo.issue_date,
+                payment_due_date: invoiceInfo.payment_due_date,
+                title: invoiceInfo.title,
+                items: itemsData.items,
+                subtotal: itemsData.subtotal,
+                tax_amount: itemsData.tax_amount,
+                total_amount: itemsData.total_amount,
+                notes: itemsData.notes,
+              }}
+            />
+          )}
+        </div>
+
+        {/* ナビゲーションボタン */}
+        <div className="flex justify-between items-center bg-white shadow rounded-lg p-4">
+          <div>
+            {currentStep > 1 && (
+              <Button onClick={handleBack} variant="outline">
+                戻る
+              </Button>
+            )}
+          </div>
+
+          <div className="flex space-x-3">
+            {currentStep === 4 ? (
+              <>
+                <Button
+                  onClick={handleSaveDraft}
+                  variant="outline"
+                  loading={saving}
+                >
+                  下書き保存
+                </Button>
+                <Button onClick={handleSaveConfirmed} loading={saving}>
+                  保存して確定
+                </Button>
+              </>
+            ) : (
+              <Button onClick={handleNext}>次へ</Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </DashboardLayout>
+  )
+}
+
+export default function InvoiceNewPage() {
+  return (
+    <ProtectedRoute>
+      <InvoiceNewContent />
+    </ProtectedRoute>
+  )
+}
